@@ -1,5 +1,5 @@
 /**
- * Copyright 2018, 2019, 2023, 2024 IBM Corporation
+ * Copyright 2018, 2019, 2023, 2024, 2026 IBM Corporation
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -20,7 +20,6 @@ import com.ibm.eventstreams.connect.mqsink.MQSinkConfig;
 import com.ibm.mq.jms.MQQueue;
 
 import java.nio.ByteBuffer;
-import java.util.Iterator;
 import java.util.Map;
 
 import javax.jms.Destination;
@@ -50,6 +49,10 @@ public abstract class BaseMessageBuilder implements MessageBuilder {
     public String partitionPropertyName;
     public String offsetPropertyName;
     public boolean copyJmsProperties;
+    public boolean mqmdWriteEnabled;
+
+    // Converter for Kafka headers to JMS properties
+    private final KafkaToJmsHeaderConverter headerConverter = new KafkaToJmsHeaderConverter();
 
     /**
      * Configure this class.
@@ -106,6 +109,13 @@ public abstract class BaseMessageBuilder implements MessageBuilder {
             copyJmsProperties = Boolean.valueOf(copyhdr);
         }
 
+        final String mqmdWrite = props.get(MQSinkConfig.CONFIG_NAME_MQ_MQMD_WRITE_ENABLED);
+        if (mqmdWrite != null) {
+            mqmdWriteEnabled = Boolean.valueOf(mqmdWrite);
+        }
+
+        headerConverter.setMqmdWriteEnabled(mqmdWriteEnabled);
+
         log.trace("[{}]  Exit {}.configure", Thread.currentThread().getId(), this.getClass().getName());
     }
 
@@ -118,6 +128,7 @@ public abstract class BaseMessageBuilder implements MessageBuilder {
      * @return the JMS message
      */
     public abstract Message getJMSMessage(JMSContext jmsCtxt, SinkRecord record);
+
 
     /**
      * Convert a Kafka Connect SinkRecord into a JMS message.
@@ -180,14 +191,6 @@ public abstract class BaseMessageBuilder implements MessageBuilder {
             }
         }
 
-        if (replyToQueue != null) {
-            try {
-                m.setJMSReplyTo(replyToQueue);
-            } catch (final JMSException jmse) {
-                throw new ConnectException("Failed to set reply-to queue", jmse);
-            }
-        }
-
         if (topicPropertyName != null) {
             try {
                 m.setStringProperty(topicPropertyName, record.topic());
@@ -213,13 +216,23 @@ public abstract class BaseMessageBuilder implements MessageBuilder {
         }
 
         if (copyJmsProperties) {
-            for (Iterator<Header> iterator = record.headers().iterator(); iterator.hasNext();) {
-                final Header header = iterator.next();
+            for (final Header header : record.headers()) {
                 try {
-                    m.setStringProperty(header.key(), header.value().toString());
-                } catch (final JMSException jmse) {
-                    throw new ConnectException("Failed to set header", jmse);
+                    headerConverter.copyHeaderToJmsProperty(m, header);
+                } catch (final IllegalArgumentException iae) {
+                    // Bad header name or unconvertible value — skip and continue
+                    log.warn("Skipping header '{}': {}", header.key(), iae.getMessage());
                 }
+            }
+        }
+
+        // Set the JMSReplyTo property if a reply-to queue is configured, if it exists.
+        // This overrides the reply-to queue set from the JMSReplyTo header from source Kafka Connect record.
+        if (replyToQueue != null) {
+            try {
+                m.setJMSReplyTo(replyToQueue);
+            } catch (final JMSException jmse) {
+                throw new ConnectException("Failed to set reply-to queue", jmse);
             }
         }
 
